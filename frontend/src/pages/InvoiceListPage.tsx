@@ -14,6 +14,7 @@ import type { ColumnsType } from 'antd/es/table';
 import type { TableRowSelection as AntTableRowSelection } from 'antd/es/table/interface';
 import { invoiceApi, supplierApi } from '../api/client';
 import { getAccountPeriod } from '../lib/accountPeriod';
+import { fileToStorageDataUrl } from '../lib/image-storage';
 import dayjs from 'dayjs';
 
 export default function InvoiceListPage() {
@@ -247,34 +248,8 @@ export default function InvoiceListPage() {
     if (!selectedInvoice) return;
     try {
       setDetailUploading(true);
-      // 压缩图片：缩放到 1200px 宽 + JPEG 0.75 质量
-      const file = options.file;
-      let base64: string;
-      if (file.type.startsWith('image/')) {
-        base64 = await new Promise<string>((resolve, reject) => {
-          const img = new window.Image();
-          img.onload = () => {
-            const canvas = document.createElement('canvas');
-            let { width, height } = img;
-            const MAX_W = 1200;
-            if (width > MAX_W) { height = Math.round(height * MAX_W / width); width = MAX_W; }
-            canvas.width = width; canvas.height = height;
-            const ctx = canvas.getContext('2d');
-            if (!ctx) { reject(new Error('Canvas 不可用')); return; }
-            ctx.drawImage(img, 0, 0, width, height);
-            resolve(canvas.toDataURL('image/jpeg', 0.75));
-          };
-          img.onerror = () => reject(new Error('图片加载失败'));
-          img.src = URL.createObjectURL(file);
-        });
-      } else {
-        base64 = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(reader.result as string);
-          reader.onerror = () => reject(new Error('文件读取失败'));
-          reader.readAsDataURL(file);
-        });
-      }
+      // 与上传入库共用同一压缩策略，保证放大查看时文字可读
+      const base64 = await fileToStorageDataUrl(options.file);
       await invoiceApi.update(selectedInvoice.id, { image_data: base64 });
       // 用函数式更新避免直接 mutate 引用
       setSelectedInvoice((prev: any) => prev ? { ...prev, image_data: base64 } : prev);
