@@ -10,7 +10,7 @@ Invoice OCR Service - 增值税发票自动识别
 import os
 import re
 import logging
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 from datetime import datetime, timedelta
 
 logger = logging.getLogger(__name__)
@@ -80,10 +80,9 @@ def _parse_tax_id(text: str) -> Optional[str]:
 def _company_names(texts: List[str]) -> List[str]:
     names = []
     for t in texts:
-        s = t.strip()
-        if ("公司" in s or "厂" in s or "有限" in s or "中心" in s) and 4 <= len(s) <= 40:
-            if not re.fullmatch(r'[\d\s年明月日]+', s):
-                names.append(s)
+        s = _clean_name(t)
+        if _is_company_name(s) and not re.fullmatch(r'[\d\s年明月日]+', s):
+            names.append(s)
     # 去重保序
     seen, out = set(), []
     for n in names:
@@ -91,6 +90,116 @@ def _company_names(texts: List[str]) -> List[str]:
             seen.add(n)
             out.append(n)
     return out
+
+
+# ---------------------------------------------------------------------------
+# 买卖方识别：按增值税发票固定版式（购买方左 / 销售方右），不按公司名称关键字判断
+# ---------------------------------------------------------------------------
+_ANCHOR_ALIASES = {
+    "销售方": ["销方", "销售方信息", "销方信息", "销售 方", "销舊方", "銷售方"],
+    "购买方": ["购方", "购买方信息", "购方信息", "购买 方", "購買方", "購方"],
+}
+_COMPANY_RE = re.compile(r"(公司|厂|中心|有限|合伙|合作社|商行|商店|事务所|研究院|医院|学校|集团)")
+_NAME_RE = re.compile(r"名\s*称\s*[:：]?\s*([^\n\r]{2,60}?)(?=\s{2,}|名\s*称|统一社会|统一|纳税|税号|识别号|信用代码|$)")
+_TAX_HIT_RE = re.compile(
+    r"(?:纳税人识别号|纳税人识别号码|统一社会信用代码|信用代码|纳税号|识别号)[号碼：:\s]*([0-9A-HJ-NPQRTUWXY]{18})",
+    re.I,
+)
+
+
+def _compact(s: str) -> str:
+    return re.sub(r"\s+", "", s)
+
+
+def _has_anchor(s: str, anchor: str) -> bool:
+    c = _compact(s)
+    if _compact(anchor) in c:
+        return True
+    return any(_compact(a) in c for a in _ANCHOR_ALIASES.get(anchor, []))
+
+
+def _find_anchor(lines: List[str], anchor: str) -> Optional[Tuple[int, int]]:
+    targets = [_compact(anchor)] + [_compact(a) for a in _ANCHOR_ALIASES.get(anchor, [])]
+    for i, line in enumerate(lines):
+        c = _compact(line)
+        for target in targets:
+            pos = c.find(target)
+            if pos >= 0:
+                return i, pos
+    return None
+
+
+def _clean_name(raw: str) -> str:
+    s = re.sub(r"^名称[：:\s]*", "", raw.strip())
+    return re.sub(r"[：:，,。;；、\s]+$", "", s).strip()
+
+
+def _is_company_name(name: str) -> bool:
+    return 4 <= len(name) <= 40 and bool(_COMPANY_RE.search(name))
+
+
+def _collect_name_hits(lines: List[str]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    for i, line in enumerate(lines):
+        for m in _NAME_RE.finditer(line):
+            name = _clean_name(m.group(1))
+            if _is_company_name(name) and not any(h["name"] == name for h in hits):
+                hits.append({"name": name, "line": i, "col": m.start()})
+    return hits
+
+
+def _collect_tax_hits(lines: List[str]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    for i, line in enumerate(lines):
+        for m in _TAX_HIT_RE.finditer(line):
+            hits.append({"id": m.group(1).upper(), "line": i, "col": m.start()})
+    return hits
+
+
+def _identify_parties(lines: List[str], name_hits: List[Dict[str, Any]]) -> Tuple[str, str]:
+    """按锚点区块 / 阅读顺序判定购买方与销售方，禁止按公司名称关键字交换。"""
+    if not name_hits:
+        return "", ""
+    ordered = sorted(name_hits, key=lambda h: (h["line"], h["col"]))
+    buyer_anchor = _find_anchor(lines, "购买方")
+    seller_anchor = _find_anchor(lines, "销售方")
+    buyer = seller = ""
+
+    if buyer_anchor and seller_anchor and buyer_anchor[0] == seller_anchor[0] and buyer_anchor[1] < seller_anchor[1]:
+        boundary = (buyer_anchor[1] + seller_anchor[1]) / 2
+        for h in ordered:
+            cpos = _compact(lines[h["line"]]).find(_compact(h["name"]))
+            if cpos >= boundary:
+                if not seller:
+                    seller = h["name"]
+            elif not buyer:
+                buyer = h["name"]
+    elif buyer_anchor and seller_anchor:
+        first_line = min(buyer_anchor[0], seller_anchor[0])
+        second_line = max(buyer_anchor[0], seller_anchor[0])
+        first_is_buyer = buyer_anchor[0] < seller_anchor[0]
+        for h in ordered:
+            if h["line"] < first_line:
+                continue
+            kind = "buyer" if h["line"] < second_line else "seller"
+            if not first_is_buyer:
+                kind = "seller" if kind == "buyer" else "buyer"
+            if kind == "buyer" and not buyer:
+                buyer = h["name"]
+            if kind == "seller" and not seller:
+                seller = h["name"]
+
+    if not buyer or not seller:
+        if len(ordered) >= 2:
+            if not buyer:
+                buyer = ordered[0]["name"]
+            if not seller:
+                seller = ordered[1]["name"]
+        else:
+            buyer = seller = ordered[0]["name"]
+    if buyer == seller and len(ordered) >= 2 and ordered[0]["name"] != ordered[1]["name"]:
+        buyer, seller = ordered[0]["name"], ordered[1]["name"]
+    return seller, buyer
 
 
 def _parse_structured(text: str, texts: List[str]) -> Dict[str, Any]:
@@ -142,25 +251,62 @@ def _parse_structured(text: str, texts: List[str]) -> Dict[str, Any]:
     if rm:
         tax_rate = f"{rm.group(1)}%"
 
-    # 税号
-    tax_ids = []
-    for t in texts:
-        tid = _parse_tax_id(t)
-        if tid:
-            tax_ids.append(tid)
-    tax_ids = list(dict.fromkeys(tax_ids))
+    # 买卖方名称：按发票版式判定（购买方左 / 销售方右），不再按公司名称关键字交换
+    name_hits = _collect_name_hits(texts)
+    seller_name, buyer_name = _identify_parties(texts, name_hits)
 
-    companies = _company_names(texts)
+    if not seller_name or not buyer_name:
+        companies = _company_names(texts)
+        if len(companies) >= 2:
+            if not buyer_name:
+                buyer_name = companies[0]
+            if not seller_name:
+                seller_name = companies[1]
+        elif companies:
+            buyer_name = seller_name = companies[0]
 
-    # 买卖方：通常第一段为公司名为购方，后段为销方
-    buyer_name = companies[0] if companies else ""
-    seller_name = companies[1] if len(companies) > 1 else (companies[0] if companies else "")
-    buyer_tax_id = tax_ids[0] if tax_ids else ""
-    seller_tax_id = tax_ids[1] if len(tax_ids) > 1 else (tax_ids[0] if tax_ids else "")
+    # 税号：按名称所在行/列就近配对，避免买卖方税号错位
+    tax_hits = _collect_tax_hits(texts)
+    tax_by_name: Dict[str, str] = {}
+    used_tax = set()
+    for name_hit in name_hits:
+        best, best_score = -1, float("inf")
+        for i, tax_hit in enumerate(tax_hits):
+            if i in used_tax:
+                continue
+            dl = abs(tax_hit["line"] - name_hit["line"])
+            score = dl * 1000
+            if dl == 0:
+                score = abs(tax_hit["col"] - name_hit["col"])
+                if tax_hit["col"] <= name_hit["col"]:
+                    score += 5000
+            else:
+                score += abs(tax_hit["col"] - name_hit["col"]) / 100
+            if score < best_score:
+                best_score, best = score, i
+        if best >= 0:
+            tax_by_name[name_hit["name"]] = tax_hits[best]["id"]
+            used_tax.add(best)
 
-    # 若销方名含购方关键字则互换
-    if seller_name and ("三力" in seller_name or "购方" in seller_name):
-        buyer_name, seller_name = seller_name, buyer_name
+    def tax_for(name: str) -> str:
+        if not name:
+            return ""
+        if name in tax_by_name:
+            return tax_by_name[name]
+        for n, tid in tax_by_name.items():
+            if n in name or name in n:
+                return tid
+        return ""
+
+    seller_tax_id = tax_for(seller_name)
+    buyer_tax_id = tax_for(buyer_name)
+    tax_ids = list(dict.fromkeys(t["id"] for t in tax_hits))
+    if not seller_tax_id and len(tax_ids) > 1:
+        seller_tax_id = tax_ids[1]
+    if not buyer_tax_id and tax_ids:
+        buyer_tax_id = tax_ids[0]
+    if not seller_tax_id and tax_ids:
+        seller_tax_id = tax_ids[0]
 
     return {
         "invoice_no": invoice_no,
