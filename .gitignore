@@ -45,3 +45,9 @@ desktop.ini
 
 # ----- Temp -----
 install_deps.bat
+
+# wrangler files
+.wrangler
+.dev.vars*
+!.dev.vars.example
+!.env.example
